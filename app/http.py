@@ -24,8 +24,8 @@ import json
 import os
 import socket
 import threading
-import time
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, Optional
 from urllib.parse import parse_qs, urlparse
@@ -38,11 +38,9 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 
 def _in_thread(fn, *args):
     """Run ``fn`` on a helper thread and hand back its future-ish handle."""
-    import concurrent.futures
-
     pool = getattr(_in_thread, "_pool", None)
     if pool is None:
-        pool = concurrent.futures.ThreadPoolExecutor(
+        pool = ThreadPoolExecutor(
             max_workers=64, thread_name_prefix="admit"
         )
         _in_thread._pool = pool
@@ -213,14 +211,20 @@ class Handler(BaseHTTPRequestHandler):
                 self.service.open_stream,
                 label, declared, digest_header, self.connection, cancel,
             )
-            while not queue_future.done():
-                if self.connection_gone():
-                    abort_queue()
-                    self.close_connection = True
-                    queue_future.exception(timeout=5)
-                    return
-                time.sleep(0.05)
-            inner = queue_future.result()
+            # Event-driven wait: hotfix admission completes the future within
+            # a millisecond, so return as soon as it is done instead of
+            # sleeping a flat 50 ms per upload.  The short timeout only bounds
+            # how often a vanished peer is noticed while queued in legacy mode.
+            while True:
+                try:
+                    inner = queue_future.result(timeout=0.02)
+                    break
+                except TimeoutError:
+                    if self.connection_gone():
+                        abort_queue()
+                        self.close_connection = True
+                        queue_future.exception(timeout=5)
+                        return
         except UploadRejected as exc:
             code = exc.code
             self.close_connection = self.close_connection or code in (499, 503)
@@ -380,12 +384,15 @@ class Handler(BaseHTTPRequestHandler):
             limit = min(500, max(1, int(qs.get("limit", ["100"])[0])))
         except ValueError:
             return self._send_error_json(400, "offset/limit must be integers")
-        chunks = self.service.volume.snapshot()
-        page = chunks[offset : offset + limit]
+        if offset < 0:
+            return self._send_error_json(400, "offset must be non-negative")
+        # Paginated inside the volume: a listing on a full volume never copies
+        # the whole 50k-entry index.
+        page, total = self.service.volume.page(offset, limit)
         return self._send_json(
             200,
             {
-                "total": len(chunks),
+                "total": total,
                 "offset": offset,
                 "chunks": [c.to_dict() for c in page],
             },

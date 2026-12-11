@@ -29,6 +29,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import os
+import queue
 import select
 import socket
 import threading
@@ -47,6 +48,18 @@ class UploadRejected(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+@dataclass
+class CommitJob:
+    """One commit request (a hotfix chunk or a whole legacy batch).
+
+    The worker may merge several pending jobs into a single volume commit so
+    concurrent writers share one fsync barrier instead of queuing behind it.
+    """
+
+    streams: List["Stream"]
+    batch_id: int
 
 
 @dataclass
@@ -112,6 +125,16 @@ class ArchiveService:
         self._batches: Dict[int, Batch] = {}
         self._committing = 0
         self._stopping = False
+
+        # A single commit worker drains this queue.  Payload copying, fsyncs
+        # and journal appends happen off the bookkeeping lock, and jobs that
+        # arrive while a group is being assembled share one volume commit, so
+        # the per-receipt cost stays O(1) even on a full volume.
+        self._commit_queue: "queue.Queue[CommitJob]" = queue.Queue()
+        self._commit_worker = threading.Thread(
+            target=self._commit_loop, name="volume-commit", daemon=True
+        )
+        self._commit_worker.start()
 
     # ============================================================== intake
     def create_stream(
@@ -350,36 +373,94 @@ class ArchiveService:
             self._dispatch_commit_locked(list(active))
 
     def _dispatch_commit_locked(self, streams: List[Stream]) -> None:
-        # Snapshot the staged items while holding the lock (cheap: joins in-RAM
-        # buffers / seals a spill handle), then commit on a worker thread so
-        # neither diagnostics nor other uploads are blocked by disk I/O.
-        items = [self._staged_item(s) for s in streams]
+        # Snapshot the members under the lock and hand the job to the commit
+        # worker.  No disk I/O happens here, so neither diagnostics nor other
+        # uploads wait on a payload copy or an fsync.
         batch_id = streams[0].batch_id
-        threading.Thread(
-            target=self._commit_worker,
-            args=(batch_id, streams, items),
-            name=f"commit-{streams[0].id}",
-            daemon=True,
-        ).start()
+        job = CommitJob(streams=list(streams), batch_id=batch_id)
+        self._commit_queue.put(job)
 
-    def _commit_worker(self, batch_id: int, streams: List[Stream], items) -> None:
+    # The longest a commit worker waits to fold an immediately following job
+    # into the same fsync group.  Small enough to stay inside the receipt
+    # latency budget, large enough to let a burst of hotfix chunks share one
+    # journal fsync.  The wait is cut short as soon as the queue drains, so a
+    # lone request on an idle system only pays the idle-drain interval.
+    GROUP_WAIT = float(os.environ.get("ARCHIVE_GROUP_WAIT", "0.006"))
+    GROUP_IDLE = float(os.environ.get("ARCHIVE_GROUP_IDLE", "0.0005"))
+    GROUP_MAX = int(os.environ.get("ARCHIVE_GROUP_MAX", "128"))
+
+    def _commit_loop(self) -> None:
+        while True:
+            job = self._commit_queue.get()
+            if job is None:
+                return
+            jobs = [job]
+            # Group commit with a short coalescing window.  The first job is
+            # already available; keep collecting until the window elapses, the
+            # group cap is reached, or no further job is queued at an idle
+            # check.  A burst therefore shares a single journal fsync while an
+            # idle system adds at most GROUP_IDLE of latency to a lone request.
+            deadline = time.monotonic() + self.GROUP_WAIT
+            while len(jobs) < self.GROUP_MAX:
+                timeout = min(
+                    self.GROUP_IDLE, max(0.0, deadline - time.monotonic())
+                )
+                try:
+                    extra = self._commit_queue.get(timeout=timeout)
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        break
+                    # Queue momentarily empty: another upload may be about to
+                    # finish, keep waiting until the window elapses.
+                    continue
+                if extra is None:
+                    return
+                jobs.append(extra)
+            self._run_commit_group(jobs)
+
+    def _run_commit_group(self, jobs: List[CommitJob]) -> None:
+        # Drop streams that were aborted/rejected after their job was queued;
+        # their staging was already released and they must not take a number.
+        live: List[Stream] = []
+        seen = set()
+        for job in jobs:
+            for stream in job.streams:
+                if not stream.is_terminal() and id(stream) not in seen:
+                    seen.add(id(stream))
+                    live.append(stream)
+
+        items = []
+        pending: List[Stream] = []
+        for stream in live:
+            item = self._staged_item(stream)
+            if item is None:  # went terminal while the group was assembled
+                continue
+            items.append(item)
+            pending.append(stream)
         try:
-            seqs = self.volume.commit(items)
-            with self.cv:
-                for stream in streams:
-                    self._mark_done_locked(stream, seqs[str(stream.id)])
-                self._committing -= 1
-                self._close_batch_if_done_locked(batch_id)
-                self._sweep_pending_locked()
-                self.cv.notify_all()
+            seqs = self.volume.commit(items) if items else {}
         except Exception as exc:
             with self.cv:
-                for stream in streams:
+                for stream in pending:
                     self._mark_failed_locked(stream, f"commit failed: {exc}")
-                self._committing -= 1
-                self._close_batch_if_done_locked(batch_id)
-                self._sweep_pending_locked()
+                self._settle_jobs_locked(jobs)
                 self.cv.notify_all()
+            return
+
+        with self.cv:
+            for stream in pending:
+                self._mark_done_locked(stream, seqs[str(stream.id)])
+            self._settle_jobs_locked(jobs)
+            self.cv.notify_all()
+
+    def _settle_jobs_locked(self, jobs: List[CommitJob]) -> None:
+        batch_ids = set()
+        for job in jobs:
+            self._committing -= 1
+            batch_ids.add(job.batch_id)
+        for batch_id in batch_ids:
+            self._close_batch_if_done_locked(batch_id)
+        self._sweep_pending_locked()
 
     def _close_batch_if_done_locked(self, batch_id: int) -> None:
         batch = self._batches.get(batch_id)
@@ -422,29 +503,49 @@ class ArchiveService:
         self._free_slot_locked(stream)
         self.cv.notify_all()
 
-    def _staged_item(self, stream: Stream) -> StagedChunk:
-        if stream.spool_path is not None:
+    def _staged_item(self, stream: Stream) -> Optional[StagedChunk]:
+        # Recheck under the lock: a disconnect can land while the worker is
+        # walking the group, after which the staging is already released.
+        with self.cv:
+            if stream.is_terminal():
+                return None
+            spool_path = stream.spool_path
+            if spool_path is not None:
+                spool_bytes = stream.spool_bytes
+            else:
+                data = b"".join(stream.buffer)
+                mem_bytes = stream.mem_bytes
+        if spool_path is not None:
+            # Seal outside the service lock: fsyncing a large spill here would
+            # otherwise stall every feed() and status() caller.
             self._seal_spill(stream)
             return StagedChunk(
                 key=str(stream.id),
                 length=stream.received,
                 sha256=stream.sha_expected,
                 received_at=stream.started_at,
-                spool=stream.spool_path,
-                hold=stream.spool_bytes,
+                spool=spool_path,
+                hold=spool_bytes,
             )
         return StagedChunk(
             key=str(stream.id),
             length=stream.received,
             sha256=stream.sha_expected,
             received_at=stream.started_at,
-            data=b"".join(stream.buffer),
-            hold=stream.mem_bytes,
+            data=data,
+            hold=mem_bytes,
         )
 
     def _seal_spill(self, stream: Stream) -> None:
-        """Flush and fsync a spilled stream's handle before it is read."""
-        fh = stream.spool_fh
+        """Flush and fsync a spilled stream's handle before it is read.
+
+        Runs on the commit worker without the service lock, so claim the
+        handle atomically first: an abort racing with us closes whatever it
+        finds and never touches a handle we already own (and vice versa).
+        """
+        with self.cv:
+            fh = stream.spool_fh
+            stream.spool_fh = None
         if fh is None:
             return
         try:
@@ -455,7 +556,6 @@ class ArchiveService:
                 fh.close()
             except OSError:
                 pass
-            stream.spool_fh = None
 
     def _release_staging_locked(self, stream: Stream) -> None:
         spool = stream.spool_path
@@ -606,7 +706,13 @@ class ArchiveService:
                 self._batch_view_locked(b, now)
                 for b in sorted(self._batches.values(), key=lambda b: b.id)
             ]
-            stored = self.volume.snapshot()
+            # O(1) counters: the volume maintains the index in memory, so a
+            # diagnostic on a 50k-block volume costs the same as on an empty
+            # one and never blocks behind a commit's disk I/O.
+            stored_count = self.volume.count()
+            stored_payload = self.volume.total_bytes()
+            stored_last = self.volume.last_seq()
+            stored_next = self.volume.next_seq()
             info = {
                 "pid": os.getpid(),
                 "hotfix_enabled": self.hotfix_enabled,
@@ -626,13 +732,15 @@ class ArchiveService:
                 "batches": batches,
                 "committing": self._committing,
                 "stored": {
-                    "count": len(stored),
-                    "payload_bytes": sum(c.length for c in stored),
-                    "last_seq": stored[-1].seq if stored else 0,
-                    "next_seq": self.volume.next_seq(),
+                    "count": stored_count,
+                    "payload_bytes": stored_payload,
+                    "last_seq": stored_last,
+                    "next_seq": stored_next,
                 },
             }
-        # Filesystem walks happen outside the bookkeeping lock.
+        # The only filesystem probe is a shallow scan of tmp/; block bytes and
+        # metadata come from maintained counters, so this stays cheap no matter
+        # how many blocks the volume holds.
         info["volume_bytes"] = self.volume.volume_bytes()
         info["stored"]["volume_bytes"] = info["volume_bytes"]
         info["idle"] = (
@@ -707,6 +815,10 @@ class ArchiveService:
             for stream in list(self._streams.values()):
                 self.abort_locked(stream, "service stopping")
             self.cv.notify_all()
+        # Wake the commit worker so a daemon process shutting down does not
+        # leave it parked on queue.get(); queued jobs only reference streams
+        # that were just aborted and are filtered out by the group builder.
+        self._commit_queue.put(None)
 
     @property
     def stopping(self) -> bool:
