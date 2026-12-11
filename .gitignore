@@ -1,0 +1,12 @@
+# Byte-exact Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime volume (created by the service, never committed)
+data/
+*.log
+
+# Local developer overrides
+.env
+docker-compose.override.yml

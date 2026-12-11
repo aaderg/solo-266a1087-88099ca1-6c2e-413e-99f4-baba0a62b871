@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>流式归档 · 热修控制台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header>
+  <h1>流式归档 · 热修控制台</h1>
+  <div class="meta">
+    <span>PID <b id="pid">–</b></span>
+    <span>模式 <b id="mode">–</b></span>
+    <span>槽位 <b id="slots">–</b></span>
+    <span>在途 <b id="inflight">–</b></span>
+    <span class="dot" id="link-dot"></span><span id="link-text">连接中…</span>
+  </div>
+</header>
+
+<nav>
+  <button id="btn-hotfix-on">开启热修</button>
+  <button id="btn-hotfix-off" class="secondary">关闭热修</button>
+  <label class="inline">暂存上限
+    <input type="number" id="staging-input" min="1" step="1"> B
+    <button id="btn-staging" class="secondary">应用</button>
+  </label>
+  <span class="grow"></span>
+  <span class="note" id="action-note"></span>
+</nav>
+
+<section class="cards">
+  <div class="card"><h2>已存载荷</h2><div class="big" id="bytes-payload">–</div><div class="sub">净载荷字节</div></div>
+  <div class="card"><h2>内存暂存</h2><div class="big" id="bytes-mem">–</div><div class="sub" id="staging-sub">上限 –</div></div>
+  <div class="card"><h2>卷总占用</h2><div class="big" id="bytes-volume">–</div><div class="sub" id="volume-sub">含清单与溢出文件</div></div>
+</section>
+
+<section class="panel">
+  <h2>在途流与槽位</h2>
+  <table id="streams">
+    <thead><tr>
+      <th>请求号</th><th>标签</th><th>状态</th><th>批</th><th>占槽</th>
+      <th>实收 / 总字节</th><th>停顿时长</th><th>等待</th><th>内存暂存</th><th>序号</th>
+    </tr></thead>
+    <tbody></tbody>
+  </table>
+  <p class="empty" id="streams-empty">当前无在途流</p>
+</section>
+
+<section class="panel">
+  <h2>批次阻塞诊断</h2>
+  <div id="batches"><p class="empty">没有开放的批次</p></div>
+</section>
+
+<section class="panel">
+  <h2>排队请求</h2>
+  <table id="queued">
+    <thead><tr><th>请求号</th><th>标签</th><th>总字节</th><th>已等时长</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <p class="empty" id="queued-empty">队列为空</p>
+</section>
+
+<section class="panel">
+  <h2>内置并发负载</h2>
+  <p class="hint">负载在浏览器中真实发起流式上传；慢流完全可控，可续传、断连、自传块。</p>
+  <div class="grid">
+    <label>快请求数 <input type="number" id="load-fast" value="6" min="1" max="64"></label>
+    <label>快块大小 (B) <input type="number" id="load-fast-size" value="262144" min="1"></label>
+    <label>慢流数 <input type="number" id="load-slow" value="2" min="0" max="16"></label>
+    <label>慢流总字节 <input type="number" id="load-slow-size" value="4194304" min="1"></label>
+    <label>慢流速率 (B/s) <input type="number" id="load-slow-rate" value="65536" min="1"></label>
+    <label>快流速率 (B/s)<input type="number" id="load-fast-rate" value="0" min="0" placeholder="0=不限"></label>
+  </div>
+  <div class="row">
+    <button id="btn-run">运行并发负载</button>
+    <button id="btn-stop" class="secondary">中止全部负载</button>
+    <button id="btn-selfup" class="secondary">自传块</button>
+    <span class="grow"></span>
+    <span class="note" id="load-note"></span>
+  </div>
+  <table id="loads">
+    <thead><tr><th>本地请求</th><th>类型</th><th>进度</th><th>状态</th><th>序号 / 错误</th><th>操作</th></tr></thead>
+    <tbody></tbody>
+  </table>
+</section>
+
+<section class="panel">
+  <h2>只读诊断</h2>
+  <div class="row"><button id="btn-refresh" class="secondary">刷新诊断</button><span class="note" id="diag-note"></span></div>
+  <pre id="diag"></pre>
+</section>
+
+<footer>
+  <span>块序号即读取地址：<code>/api/chunks/&lt;seq&gt;</code></span>
+</footer>
+<script src="/app.js"></script>
+</body>
+</html>
